@@ -1,13 +1,18 @@
-version: "3.9"
-
 services:
-  nextjs:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: devxbd
-    ports:
-      - "8001:3000"
+  blue: &app
+    build: .
+    image: ${APP_NAME:-devxbd}:latest
+    container_name: ${APP_NAME:-devxbd}-blue
+    ports: ["127.0.0.1:${BLUE_PORT:-8001}:3000"]
     restart: unless-stopped
     environment:
       - NODE_ENV=production
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:3000/"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+  green:
+    <<: *app
+    container_name: ${APP_NAME:-devxbd}-green
+    ports: ["127.0.0.1:${GREEN_PORT:-8002}:3000"]
