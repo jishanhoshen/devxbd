@@ -1,53 +1,78 @@
 #!/bin/bash
 # Blue-green steps run by Jenkins on the production server.
-#   blue-green.sh start <tag>   start devxbd:<tag> on the idle colour and health-check it
-#   blue-green.sh switch        point Nginx at the idle colour, then stop the old one
+#   blue-green.sh start <tag>   start devxbd:<tag> on the idle colour and wait until healthy
+#   blue-green.sh switch        point the web-server container at that colour, stop the old one
 #   blue-green.sh rollback      bring back the previous container and switch to it
 set -euo pipefail
 
 APP_DIR=${APP_DIR:-/opt/devxbd}
-UPSTREAM=${UPSTREAM:-/etc/nginx/sites-enabled/devxbd-upstream.conf}
-NGINX_TEST=${NGINX_TEST:-nginx -t}
-NGINX_RELOAD=${NGINX_RELOAD:-nginx -s reload}
 DRAIN=${DRAIN:-30}
 export APP_NAME=${APP_NAME:-devxbd}
-export BLUE_PORT=${BLUE_PORT:-8001}
-export GREEN_PORT=${GREEN_PORT:-8002}
+export WEB_PORT=${WEB_PORT:-8001}
+PRETEST_PORT=${PRETEST_PORT:-18009}
+LEGACY=${LEGACY:-$APP_NAME}          # single container used before blue-green
+WEB=$APP_NAME-web-server
 
 cd "$APP_DIR"
+ACTIVE=web/active.inc
 compose() { docker compose -p "$APP_NAME-bg" -f docker-compose.yml "$@"; }
+running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
+answers() { curl -fsS -o /dev/null --max-time 20 --retry 5 --retry-delay 1 --retry-all-errors "http://127.0.0.1:$1/"; }
+point_to() { echo "set \$app $APP_NAME-$1;" > "$ACTIVE"; }
 
-[ -f "$UPSTREAM" ] || { echo "Missing $UPSTREAM (do the first-time setup)"; exit 1; }
-if grep -q ":$BLUE_PORT;" "$UPSTREAM"; then
-  old=blue new=green port=$GREEN_PORT
-elif grep -q ":$GREEN_PORT;" "$UPSTREAM"; then
-  old=green new=blue port=$BLUE_PORT
-else
-  echo "Cannot tell the live colour from $UPSTREAM"; exit 1
+if [ ! -f "$ACTIVE" ]; then old=none new=blue
+elif grep -q -- "-blue;" "$ACTIVE"; then old=blue new=green
+elif grep -q -- "-green;" "$ACTIVE"; then old=green new=blue
+else echo "Cannot tell the live colour from $ACTIVE"; exit 1
 fi
 
 healthy() {
-  compose up -d --no-build --wait --wait-timeout 120 "$@" "$new" &&
-    curl -fsS -o /dev/null --max-time 20 "http://127.0.0.1:$port/"
+  compose up -d --no-deps --no-build --wait --wait-timeout 120 "$@" "$new"
 }
 
 fail_new() {
-  echo "$new failed the health check; live traffic stays on $old"
+  echo "$new failed the health check; live traffic is unchanged ($old)"
   compose logs --tail 40 "$new" || true
   compose stop "$new" || true
   exit 1
 }
 
-switch() {
-  curl -fsS -o /dev/null --max-time 20 "http://127.0.0.1:$port/" || { echo "$new is not answering"; exit 1; }
-  backup=$(mktemp)
-  cp "$UPSTREAM" "$backup"
-  echo "upstream ${APP_NAME}_app { server 127.0.0.1:$port; }" > "$UPSTREAM"
-  if ! $NGINX_TEST || ! $NGINX_RELOAD; then
-    cp "$backup" "$UPSTREAM"; echo "Nginx rejected the change; restored"; exit 1
+# First switch only: test the web-server on a spare port, then take over the public port
+first_switch() {
+  point_to "$new"
+  compose run -d --no-deps --name "$WEB-pretest" -p "127.0.0.1:$PRETEST_PORT:80" web >/dev/null
+  if ! answers "$PRETEST_PORT"; then
+    docker logs --tail 20 "$WEB-pretest" || true
+    docker rm -f "$WEB-pretest" >/dev/null; rm -f "$ACTIVE"
+    echo "web-server pre-test failed; nothing was changed"; exit 1
   fi
-  rm -f "$backup"
-  echo "Live: $new (port $port). Draining $old for ${DRAIN}s"
+  docker rm -f "$WEB-pretest" >/dev/null
+  compose create --no-recreate web
+  had_legacy=no
+  if running "$LEGACY"; then had_legacy=yes; echo "Stopping $LEGACY to free port $WEB_PORT"; docker stop -t 2 "$LEGACY" >/dev/null; fi
+  if ! compose start web || ! answers "$WEB_PORT"; then
+    compose stop web || true; rm -f "$ACTIVE"
+    [ $had_legacy = yes ] && docker start "$LEGACY"
+    echo "web-server could not take over port $WEB_PORT"; exit 1
+  fi
+}
+
+switch() {
+  [ "$(docker inspect -f '{{.State.Health.Status}}' "$APP_NAME-$new" 2>/dev/null)" = healthy ] ||
+    { echo "$new is not healthy; not switching"; exit 1; }
+  if [ "$old" = none ]; then
+    first_switch
+    echo "Live: $new"
+    return
+  fi
+  backup=$(cat "$ACTIVE")
+  point_to "$new"
+  compose up -d --no-deps --no-recreate web
+  if ! docker exec "$WEB" nginx -t -q || ! docker exec "$WEB" nginx -s reload || ! answers "$WEB_PORT"; then
+    echo "$backup" > "$ACTIVE"; docker exec "$WEB" nginx -s reload || true
+    echo "Switch failed; restored $old"; exit 1
+  fi
+  echo "Live: $new. Draining $old for ${DRAIN}s"
   sleep "$DRAIN"
   compose stop "$old"
 }
@@ -62,7 +87,7 @@ case "${1:-}" in
     switch
     ;;
   rollback)
-    [ -n "$(compose ps -aq "$new")" ] || { echo "No previous container to roll back to"; exit 1; }
+    [ "$old" != none ] && [ -n "$(compose ps -aq "$new")" ] || { echo "No previous container to roll back to"; exit 1; }
     healthy --no-recreate || fail_new
     switch
     ;;

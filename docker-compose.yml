@@ -1,9 +1,15 @@
 services:
+  # Takes the public port and forwards to whichever colour is live
+  web:
+    image: nginx:1.28-alpine
+    container_name: ${APP_NAME:-devxbd}-web-server
+    ports: ["${WEB_PORT:-8001}:80"]
+    volumes: ["./web:/etc/nginx/conf.d:ro"]
+    restart: unless-stopped
   blue: &app
     build: .
     image: ${APP_NAME:-devxbd}:latest
     container_name: ${APP_NAME:-devxbd}-blue
-    ports: ["127.0.0.1:${BLUE_PORT:-8001}:3000"]
     restart: unless-stopped
     environment:
       - NODE_ENV=production
@@ -15,4 +21,3 @@ services:
   green:
     <<: *app
     container_name: ${APP_NAME:-devxbd}-green
-    ports: ["127.0.0.1:${GREEN_PORT:-8002}:3000"]

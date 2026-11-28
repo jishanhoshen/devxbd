@@ -52,8 +52,9 @@ pipeline {
       steps {
         sshagent(credentials: ['devxbd-deploy']) {
           sh '''
-            ssh -o BatchMode=yes $PROD "mkdir -p $APP_DIR"
+            ssh -o BatchMode=yes $PROD "mkdir -p $APP_DIR/web"
             scp -o BatchMode=yes docker-compose.yml deploy/blue-green.sh $PROD:$APP_DIR/
+            scp -o BatchMode=yes web/default.conf $PROD:$APP_DIR/web/
           '''
           script {
             if (params.ACTION != 'rollback') {
