@@ -21,3 +21,10 @@ services:
   green:
     <<: *app
     container_name: ${APP_NAME:-devxbd}-green
+
+# Fixed subnet: the production host has no free address pool for Docker to pick from
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${APP_SUBNET:-10.231.80.0/24}
