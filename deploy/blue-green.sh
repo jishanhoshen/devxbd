@@ -9,7 +9,6 @@ APP_DIR=${APP_DIR:-/opt/devxbd}
 DRAIN=${DRAIN:-30}
 export APP_NAME=${APP_NAME:-devxbd}
 export WEB_PORT=${WEB_PORT:-8001}
-PRETEST_PORT=${PRETEST_PORT:-18009}
 LEGACY=${LEGACY:-$APP_NAME}          # single container used before blue-green
 WEB=$APP_NAME-web-server
 
@@ -20,7 +19,8 @@ running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = tru
 answers() { curl -fsS -o /dev/null --max-time 20 --retry 5 --retry-delay 1 --retry-all-errors "http://127.0.0.1:$1/"; }
 point_to() { echo "set \$app $APP_NAME-$1;" > "$ACTIVE"; }
 
-if [ ! -f "$ACTIVE" ]; then old=none new=blue
+# Without a web-server container nothing is live yet, even if an earlier run left active.inc
+if [ ! -f "$ACTIVE" ] || ! docker inspect "$WEB" >/dev/null 2>&1; then old=none new=blue
 elif grep -q -- "-blue;" "$ACTIVE"; then old=blue new=green
 elif grep -q -- "-green;" "$ACTIVE"; then old=green new=blue
 else echo "Cannot tell the live colour from $ACTIVE"; exit 1
@@ -37,17 +37,29 @@ fail_new() {
   exit 1
 }
 
-# First switch only: test the web-server on a spare port, then take over the public port
+# Test the web-server config from inside a throwaway container, so no host port is needed
+pretest() {
+  local name=$WEB-pretest ok=no
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  if compose run -d --no-deps --name "$name" web >/dev/null; then
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      if docker exec "$name" wget -qO /dev/null -T 10 http://127.0.0.1/; then ok=yes; break; fi
+      sleep 1
+    done
+    [ $ok = yes ] || docker logs --tail 20 "$name" || true
+  fi
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  [ $ok = yes ]
+}
+
+# First switch only: test the web-server, then take over the public port
 first_switch() {
   point_to "$new"
-  compose run -d --no-deps --name "$WEB-pretest" -p "127.0.0.1:$PRETEST_PORT:80" web >/dev/null
-  if ! answers "$PRETEST_PORT"; then
-    docker logs --tail 20 "$WEB-pretest" || true
-    docker rm -f "$WEB-pretest" >/dev/null; rm -f "$ACTIVE"
-    echo "web-server pre-test failed; nothing was changed"; exit 1
+  if ! pretest; then
+    rm -f "$ACTIVE"
+    echo "web-server pre-test failed; live traffic is unchanged"; exit 1
   fi
-  docker rm -f "$WEB-pretest" >/dev/null
-  compose create --no-recreate web
+  compose create --no-recreate web || { rm -f "$ACTIVE"; echo "could not create web-server; live traffic is unchanged"; exit 1; }
   had_legacy=no
   if running "$LEGACY"; then had_legacy=yes; echo "Stopping $LEGACY to free port $WEB_PORT"; docker stop -t 2 "$LEGACY" >/dev/null; fi
   if ! compose start web || ! answers "$WEB_PORT"; then
